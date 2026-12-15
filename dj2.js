@@ -26,6 +26,82 @@ var Awty = (function Awty () {
         $.get(url);
     }
 
+    // hwm sends each command to the open socket and also queues it for /s/, so one command can arrive both ways.
+    // Each arrival cancels a matching one from the other path seen in the last 2 minutes (t6054).
+    var _seen = { ws: [], poll: [] };
+
+    function _isNew (command, from) {
+        var now = + new Date(), other = from == 'ws' ? 'poll' : 'ws', i;
+        for (var k in _seen) _seen[k] = _seen[k].filter(function (e) { return now - e.ts < 120000; });
+        for (i = 0; i < _seen[other].length; i++) {
+            if (_seen[other][i].c === command) { _seen[other].splice(i, 1); return false; }
+        }
+        _seen[from].push({ c: command, ts: now });
+        return true;
+    }
+
+    function _runCommands (data, from) {
+        var cmds = data ? String(data).split(',') : [];
+
+        cmds.forEach(function (command) {
+            var ts = + new Date(), v = null;
+
+            if (command === '0' || command === 'hb' || command === '') return;
+            if (!_isNew(command, from)) return;
+
+            command = decodeURIComponent(command);
+
+            if (command.indexOf('||') !== -1) {
+                var parts = command.split('||');
+                command = parts[0];
+                v = parts[1];
+            }
+
+            if (__actions[command] && typeof __actions[command] == 'function') __actions[command](ts, v);
+        });
+    }
+
+    function _wsLive () {
+        return window.__ws && window.__ws.readyState === 1;
+    }
+
+    // One socket per page: open only when there is none or it has closed. hwm pings at protocol level,
+    // which the page never sees, so an open socket is what counts as live. Only a socket that never opened
+    // counts as an error; after 10 of those the page stops trying (t6054).
+    function _openSocket () {
+        if (window.__ws && (window.__ws.readyState === 0 || window.__ws.readyState === 1)) return;
+        if (window.__wsErrorCount && window.__wsErrorCount >= 10) return;
+
+        var u = _server.replace('http', 'ws') + '/ws/' + _key, opened = false, ws;
+        try { ws = new WebSocket(u); } catch (e) { window.__wsErrorCount = (window.__wsErrorCount || 0) + 1; return; }
+        window.__ws = ws;
+
+        ws.onopen = function () {
+            if (_debug) console.log('ws opened', arguments);
+            opened = true;
+            window.__wsErrorCount = 0;
+            window.__lastPingTs = + new Date();
+        };
+
+        ws.onclose = function () {
+            if (!opened) window.__wsErrorCount = (window.__wsErrorCount || 0) + 1;
+            if (_debug) console.log('ws closed');
+            if (window.__ws === ws) window.__lastPingTs = 0;
+        };
+
+        ws.onmessage = function (cmd) {
+            if (_debug) console.log('ws cmd', cmd.data);
+
+            window.__lastPingTs = + new Date();
+            if (cmd.data == 'hb') return;
+
+            _runCommands(cmd.data, 'ws');
+
+            // Default action
+            if (_defaultAction && typeof _defaultAction == 'function') _defaultAction(cmd);
+        };
+    }
+
     function _poll (newConf) {
         if (typeof newConf == 'string') _key = newConf;
         if (!newConf || typeof newConf != 'object') newConf = {};
@@ -38,80 +114,15 @@ var Awty = (function Awty () {
         if (!_key) return console.warn('Cannot init without assigning a key.');
         if (!jQuery || !$) return console.warn('Requires jQuery.');
 
+        _openSocket();
+        if (_wsLive()) window.__lastPingTs = + new Date();
 
-        // Skip request if received WebSocket ping in last 30s
-        if (window.__lastPingTs > (+ new Date()) - 30000) {
-            clearTimeout(__timr);
-            return __timr = setTimeout(_poll, 15000);
-
-        } else {
-            /**
-             * Attempt to Init WebSocket connection
-             */
-            if (!window.__wsErrorCount || window.__wsErrorCount < 10) {
-                var u = _server.replace('http', 'ws') + '/ws/' + _key;
-                if (window.__ws) { try { window.__ws.close(); } catch (e) {} }
-                window.__ws = new WebSocket(u);
-
-                window.__ws.onopen = function () {
-                    if (_debug) console.log('ws opened', arguments);
-                    window.__lastPingTs = + new Date();
-                };
-
-                window.__ws.onclose = function () {
-                    window.__wsErrorCount = window.__wsErrorCount ? ++window.__wsErrorCount : 1;
-                    if (_debug) console.log('ws closed');
-                    window.__lastPingTs = 0;
-                };
-
-                window.__ws.onmessage = function (cmd) {
-                    if (_debug) console.log('ws cmd', cmd.data);
-
-                    window.__lastPingTs = + new Date();
-                    if (cmd.data == 'hb') return;
-
-                    // Process commands
-                    var cmds = cmd.data ? cmd.data.split(',') : [];
-
-                    cmds.forEach(function (command) {
-                        var ts = + new Date(), v = null;
-
-                        command = decodeURIComponent(command);
-
-                        if (command.indexOf('||') !== -1) {
-                            var parts = command.split('||');
-                            command = parts[0];
-                            v = parts[1];
-                        }
-
-                        if (__actions[command] && typeof __actions[command] == 'function') __actions[command](ts, v);
-                    });
-
-                    // Default action
-                    if (_defaultAction && typeof _defaultAction == 'function') _defaultAction(cmd);
-                };
-            }
-        }
-
+        // /s/ keeps polling while the socket is open: it is what clears the queue, and it covers a socket
+        // that died without the page noticing.
         $.get(_server + '/s/' + _key + '?_=' + rint(999999999), function (cmd) {
             var ms = new Date().getTime() - _st;
 
-            // Process commands
-            var cmds = cmd.split(',');
-
-            cmds.forEach(function (command) {
-                var ts = + new Date(), v = null;
-
-                command = decodeURIComponent(command);
-
-                if (command.indexOf('||') !== -1) {
-                    var parts = command.split('||');
-                    command = parts[0];
-                    v = parts[1];
-                }
-
-                if (__actions[command] && typeof __actions[command] == 'function') __actions[command](ts, v);
-            });
+            _runCommands(cmd, 'poll');
 
             // Adjust interval for next request
             __interval = Math.max(Math.min(ms * 12, 30000), 4800);
